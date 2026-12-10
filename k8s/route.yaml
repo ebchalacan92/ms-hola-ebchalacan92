@@ -1,0 +1,16 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: ms-hola
+  labels:
+    app: ms-hola
+    app.kubernetes.io/part-of: proyecto-final
+spec:
+  to:
+    kind: Service
+    name: ms-hola
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ms-hola
+  labels:
+    app: ms-hola
+    app.kubernetes.io/part-of: proyecto-final
+spec:
+  type: ClusterIP
+  selector:
+    app: ms-hola
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http
