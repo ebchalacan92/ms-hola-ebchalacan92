@@ -1,0 +1,116 @@
+name: CI/CD OpenShift
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SERVICE: ms-hola
+  IMAGE_REPOSITORY: ebchalacan/ms-hola
+  ENDPOINT: hola
+  EXPECTED_RESPONSE: "hola -> chao"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - name: Login Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ebchalacan
+          password: ${{ secrets.DOCKERHUB_PAT }}
+      - name: Build image with commit SHA
+        run: |
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE_REPOSITORY:$GITHUB_SHA" .
+      - name: Test container before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() {
+            docker rm -f service-test dependency-test >/dev/null 2>&1 || true
+            docker network rm smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          docker network create smoke
+          if [ "$SERVICE" = ms-hola ]; then
+            docker run -d --name dependency-test --network smoke \
+              --network-alias ms-chao ebchalacan/ms-chao:bootstrap
+          fi
+          docker run -d --name service-test --network smoke \
+            --user 12345:0 --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -p 127.0.0.1:18000:8000 -e CHAO_URL=http://ms-chao:8000 \
+            "$IMAGE_REPOSITORY:$GITHUB_SHA"
+          for attempt in $(seq 1 20); do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:18000/live; then
+              break
+            fi
+            sleep 1
+          done
+          test "$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:18000/live)" = ok
+          test "$(curl --fail --silent --show-error --max-time 30 "http://127.0.0.1:18000/$ENDPOINT")" = "$EXPECTED_RESPONSE"
+      - name: Publish image with commit SHA
+        run: docker push "$IMAGE_REPOSITORY:$GITHUB_SHA"
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENSHIFT_SERVER: ${{ secrets.OPENSHIFT_SERVER }}
+      OPENSHIFT_TOKEN: ${{ secrets.OPENSHIFT_TOKEN }}
+      OPENSHIFT_NAMESPACE: ${{ secrets.OPENSHIFT_NAMESPACE }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install OpenShift CLI
+        uses: redhat-actions/openshift-tools-installer@v3
+        with:
+          oc: "5.0.1"
+      - name: Login to the project
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${OPENSHIFT_SERVER:?Falta OPENSHIFT_SERVER}"
+          : "${OPENSHIFT_TOKEN:?Falta OPENSHIFT_TOKEN}"
+          : "${OPENSHIFT_NAMESPACE:?Falta OPENSHIFT_NAMESPACE}"
+          test "$OPENSHIFT_NAMESPACE" = ebchalacan-dev
+          oc login "$OPENSHIFT_SERVER" --token="$OPENSHIFT_TOKEN"
+          oc project "$OPENSHIFT_NAMESPACE"
+      - name: Apply manifests with the exact commit image
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="$IMAGE_REPOSITORY:$GITHUB_SHA"
+          oc set image --local -f k8s/deployment.yaml "$SERVICE=$IMAGE" \
+            -o yaml > "$RUNNER_TEMP/deployment.yaml"
+          cp "$RUNNER_TEMP/deployment.yaml" k8s/deployment.yaml
+          oc apply -n "$OPENSHIFT_NAMESPACE" -f k8s/
+          oc set image -n "$OPENSHIFT_NAMESPACE" "deployment/$SERVICE" "$SERVICE=$IMAGE"
+          oc rollout status -n "$OPENSHIFT_NAMESPACE" "deployment/$SERVICE" --timeout=180s
+          ACTUAL=$(oc get deployment "$SERVICE" -n "$OPENSHIFT_NAMESPACE" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          test "$ACTUAL" = "$IMAGE"
+      - name: Verify the running service
+        shell: bash
+        run: |
+          set -euo pipefail
+          oc exec -n "$OPENSHIFT_NAMESPACE" "deployment/$SERVICE" -- \
+            python -c "import urllib.request; assert urllib.request.urlopen('http://127.0.0.1:8000/live').read().decode() == 'ok'"
+          if [ "$SERVICE" = ms-hola ]; then
+            HOST=$(oc get route ms-hola -n "$OPENSHIFT_NAMESPACE" -o jsonpath='{.spec.host}')
+            RESPONSE=$(curl --fail --silent --show-error --max-time 30 \
+              --retry 8 --retry-all-errors --retry-delay 3 "https://$HOST/hola")
+            test "$RESPONSE" = "$EXPECTED_RESPONSE"
+            printf 'Route: https://%s/hola\nRespuesta: %s\n' "$HOST" "$RESPONSE"
+          fi
+          oc get deployment "$SERVICE" -n "$OPENSHIFT_NAMESPACE"
