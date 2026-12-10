@@ -97,6 +97,13 @@ jobs:
           cp "$RUNNER_TEMP/deployment.yaml" k8s/deployment.yaml
           oc apply -n "$OPENSHIFT_NAMESPACE" -f k8s/
           oc set image -n "$OPENSHIFT_NAMESPACE" "deployment/$SERVICE" "$SERVICE=$IMAGE"
+          REPLICAS=$(oc get deployment "$SERVICE" -n "$OPENSHIFT_NAMESPACE" -o jsonpath='{.spec.replicas}')
+          if [ "$REPLICAS" = "0" ]; then
+            echo "Recovering $SERVICE from zero replicas"
+            oc scale -n "$OPENSHIFT_NAMESPACE" "deployment/$SERVICE" --current-replicas=0 --replicas=1
+          else
+            printf '%s has %s replicas; leaving scaling to the HPA\n' "$SERVICE" "$REPLICAS"
+          fi
           oc rollout status -n "$OPENSHIFT_NAMESPACE" "deployment/$SERVICE" --timeout=180s
           ACTUAL=$(oc get deployment "$SERVICE" -n "$OPENSHIFT_NAMESPACE" -o jsonpath='{.spec.template.spec.containers[0].image}')
           test "$ACTUAL" = "$IMAGE"
